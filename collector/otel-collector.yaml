@@ -1,0 +1,85 @@
+# OpenTelemetry Collector: receives agent traces once and fans them out to every backend.
+#
+#   agents ──OTLP──▶ collector ──▶ Jaeger    (always on, part of this compose stack)
+#                              ├─▶ Langfuse  (tools/langfuse)
+#                              ├─▶ Opik      (tools/opik)
+#                              ├─▶ MLflow    (tools/mlflow)
+#                              └─▶ Laminar   (tools/laminar)
+#
+# A backend that is not running just logs retry warnings and drops its copy;
+# the other exporters are not affected (each has its own queue).
+# Credentials come from the .env file at the repo root (see .env.example).
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  batch:
+    timeout: 2s
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 400
+
+exporters:
+  debug:
+    verbosity: basic
+
+  # Jaeger all-in-one accepts OTLP natively: the "existing monitoring tool" path (OpenLLMetry's idea).
+  otlp/jaeger:
+    endpoint: jaeger:4317
+    tls:
+      insecure: true
+
+  # Langfuse v3.22+ OTLP endpoint (HTTP only).
+  otlphttp/langfuse:
+    traces_endpoint: ${env:LANGFUSE_OTLP_TRACES_ENDPOINT:-http://host.docker.internal:3000/api/public/otel/v1/traces}
+    headers:
+      Authorization: "Bearer ${env:LANGFUSE_SECRET_KEY:-sk-lf-change-me}"
+      langfuse-project-id: "${env:LANGFUSE_PROJECT_ID:-change-me}"
+      x-langfuse-ingestion-version: "4"
+    retry_on_failure:
+      max_elapsed_time: 30s
+
+  # Opik OTLP endpoint (HTTP only). The local install serves the API behind the UI on port 5173.
+  otlphttp/opik:
+    traces_endpoint: ${env:OPIK_OTLP_TRACES_ENDPOINT:-http://host.docker.internal:5173/api/v1/private/otel/v1/traces}
+    headers:
+      projectName: "${env:OPIK_PROJECT_NAME:-banking-agent}"
+      Comet-Workspace: "${env:OPIK_WORKSPACE:-default}"
+    retry_on_failure:
+      max_elapsed_time: 30s
+
+  # MLflow 3.6+ tracking server OTLP endpoint (HTTP only, SQL backend store required).
+  otlphttp/mlflow:
+    traces_endpoint: ${env:MLFLOW_OTLP_TRACES_ENDPOINT:-http://host.docker.internal:5000/v1/traces}
+    headers:
+      x-mlflow-experiment-id: "${env:MLFLOW_EXPERIMENT_ID:-0}"
+    retry_on_failure:
+      max_elapsed_time: 30s
+
+  # Laminar self-hosted backend: OTLP/gRPC on port 8001. Header key must be lowercase for gRPC.
+  otlp/laminar:
+    endpoint: ${env:LAMINAR_OTLP_GRPC_ENDPOINT:-host.docker.internal:8001}
+    tls:
+      insecure: true
+    headers:
+      authorization: "Bearer ${env:LMNR_PROJECT_API_KEY:-change-me}"
+    retry_on_failure:
+      max_elapsed_time: 30s
+
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+
+service:
+  extensions: [health_check]
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [debug, otlp/jaeger, otlphttp/langfuse, otlphttp/opik, otlphttp/mlflow, otlp/laminar]

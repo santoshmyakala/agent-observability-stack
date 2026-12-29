@@ -1,0 +1,33 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: banking-agent
+
+llm:
+  base-url: ${LLM_BASE_URL:http://localhost:11434/v1}
+  api-key: ${LLM_API_KEY:}
+  model: ${LLM_MODEL:llama3.2}
+  provider: ${LLM_PROVIDER:ollama}
+  max-steps: ${AGENT_MAX_STEPS:5}
+
+# The OpenTelemetry Spring Boot starter also reads the standard OTEL_* env vars,
+# e.g. OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318
+otel:
+  service:
+    name: banking-agent
+  exporter:
+    otlp:
+      protocol: http/protobuf
+  # Traces only: metrics and logs are left out to keep the backends focused on agent traces.
+  metrics:
+    exporter: none
+  logs:
+    exporter: none
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info

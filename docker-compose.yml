@@ -1,0 +1,89 @@
+# Core stack: local LLM, OpenTelemetry Collector, Jaeger and the two agents.
+# The five observability backends run as their own stacks (see tools/*),
+# and the collector reaches them through host.docker.internal.
+#
+#   docker compose up -d --build              # Java agent + Jaeger
+#   docker compose --profile python run --rm python-agent   # OpenLLMetry agent
+
+name: agent-observability
+
+services:
+  ollama:
+    image: ollama/ollama:latest
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama-data:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # One-shot job that downloads the model the agents use.
+  ollama-pull:
+    image: ollama/ollama:latest
+    depends_on:
+      ollama:
+        condition: service_healthy
+    environment:
+      OLLAMA_HOST: ollama:11434
+    entrypoint: ["ollama", "pull", "${LLM_MODEL:-llama3.2}"]
+    restart: "no"
+
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.116.0
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes:
+      - ./collector/otel-collector.yaml:/etc/otelcol/config.yaml:ro
+    env_file:
+      - path: .env
+        required: false
+    ports:
+      - "4317:4317"   # OTLP gRPC
+      - "4318:4318"   # OTLP HTTP
+      - "13133:13133" # health check
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      - jaeger
+
+  jaeger:
+    image: jaegertracing/all-in-one:1.64.0
+    ports:
+      - "16686:16686" # Jaeger UI
+
+  banking-agent:
+    build: ./agent-java
+    ports:
+      - "8080:8080"
+    environment:
+      LLM_BASE_URL: ${LLM_BASE_URL:-http://ollama:11434/v1}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-llama3.2}
+      LLM_PROVIDER: ${LLM_PROVIDER:-ollama}
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+      OTEL_RESOURCE_ATTRIBUTES: deployment.environment=local
+    depends_on:
+      ollama-pull:
+        condition: service_completed_successfully
+      otel-collector:
+        condition: service_started
+
+  python-agent:
+    build: ./agent-python
+    profiles: ["python"]
+    environment:
+      LLM_BASE_URL: ${LLM_BASE_URL:-http://ollama:11434/v1}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-llama3.2}
+      TRACELOOP_BASE_URL: http://otel-collector:4318
+      TRACELOOP_TELEMETRY: "false"
+    depends_on:
+      ollama-pull:
+        condition: service_completed_successfully
+      otel-collector:
+        condition: service_started
+
+volumes:
+  ollama-data:

@@ -1,0 +1,29 @@
+# MLflow tracking server with a SQLite backend store (required for OTLP trace ingestion).
+#   docker compose -f tools/mlflow/docker-compose.yml up -d
+# UI: http://localhost:5000
+
+name: mlflow
+
+services:
+  mlflow:
+    image: python:3.12-slim
+    ports:
+      - "5000:5000"
+    volumes:
+      - mlflow-data:/mlflow
+    command: >
+      sh -c "pip install --no-cache-dir 'mlflow>=3.7' &&
+             mlflow server
+               --host 0.0.0.0 --port 5000
+               --backend-store-uri sqlite:////mlflow/mlflow.db
+               --default-artifact-root /mlflow/artifacts
+               --allowed-hosts '*'"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5000/health')"]
+      interval: 15s
+      timeout: 5s
+      retries: 20
+      start_period: 60s
+
+volumes:
+  mlflow-data:
