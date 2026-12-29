@@ -49,7 +49,7 @@ jobs:
       - name: Validate collector config
         run: |
           docker run --rm -v "$PWD/collector/otel-collector.yaml:/cfg.yaml:ro" \
-            otel/opentelemetry-collector-contrib:0.116.0 validate --config=/cfg.yaml
+            otel/opentelemetry-collector-contrib:0.167.0 validate --config=/cfg.yaml
       - name: Shellcheck scripts
         run: shellcheck scripts/*.sh
 
