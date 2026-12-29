@@ -76,6 +76,22 @@ returns an error object marks its span as failed, which makes bad runs easy to f
 Each exporter has its own queue and retry limit. A backend that is not running only logs retries
 and drops its copy; the others keep working. You can run one tool or all five.
 
+## Do I need all five tools?
+
+No. Every backend is optional; use one, a few or all of them.
+
+| Setup | What you run | What you get |
+|---|---|---|
+| Minimum | `docker compose up -d --build` | Agent, collector and Jaeger: full traces with no extra tool |
+| One tool | Core stack + one `./scripts/start-backend.sh <name>` | Traces in Jaeger and that tool |
+| Comparison | Core stack + all four backends | The same trace side by side in five tools |
+
+- Backends that are not running do not break anything: the collector logs a retry warning for them and keeps delivering to the others.
+- Only put keys in `.env` for the tools you start; leave the rest as placeholders.
+- If you pick one, **MLflow** is the quickest to start (no sign-up, no key) and **Langfuse** is the most widely used for LLM apps.
+- OpenLLMetry is not a backend: it is the instrumentation in the Python agent, so it works with whichever tools are running.
+- Running all five at once needs a machine with plenty of RAM; start only the ones you want to compare.
+
 ## Using it
 
 ### Prerequisites
