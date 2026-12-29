@@ -269,6 +269,7 @@ All data is mock and in memory. Demo accounts: `ACC-1001` (SEK) and `ACC-2002` (
 | `LLM_MODEL` | `llama3.2` | agents, model pull |
 | `LLM_PROVIDER` | `ollama` | `gen_ai.provider.name` |
 | `AGENT_MAX_STEPS` | `5` | agent loop guard |
+| `AGENT_CAPTURE_CONTENT` | `true` | record prompts, answers and tool payloads on spans; `false` in production |
 | `LANGFUSE_SECRET_KEY`, `LANGFUSE_PROJECT_ID` | placeholders | collector |
 | `OPIK_PROJECT_NAME`, `OPIK_WORKSPACE` | `banking-agent`, `default` | collector |
 | `MLFLOW_EXPERIMENT_ID` | `0` | collector |
@@ -280,7 +281,7 @@ All data is mock and in memory. Demo accounts: `ACC-1001` (SEK) and `ACC-2002` (
 ```
 agent-java/            Spring Boot agent (LLM client, tools, agent loop, GenAI attributes)
 agent-python/          OpenLLMetry version of the agent
-collector/             OpenTelemetry Collector config: one receiver, six exporters
+collector/             Collector configs: local (one receiver, six exporters) and production gateway
 tools/<backend>/       How to run and use each backend
 scripts/               start-backend.sh, demo-traffic.sh
 docs/                  Architecture and trace diagrams (light and dark)
@@ -303,7 +304,7 @@ Every push and pull request runs [`ci.yml`](.github/workflows/ci.yml):
 |---|---|
 | `java-agent` | `mvn verify`: compile and unit tests |
 | `python-agent` | dependency install and compile check |
-| `stack-config` | `docker compose config` for all compose files, `otelcol validate` on the collector config, `shellcheck` on scripts |
+| `stack-config` | `docker compose config` for all compose files, `otelcol validate` on the local and production collector configs, `shellcheck` on scripts |
 | `images` | builds both agent images |
 
 ## Design decisions
@@ -316,9 +317,142 @@ Every push and pull request runs [`ci.yml`](.github/workflows/ci.yml):
 - **Local LLM by default.** Ollama keeps the demo free and offline; one env change switches to OpenAI.
 - **Loop guard.** `AGENT_MAX_STEPS` stops runaway tool loops and marks the span as failed.
 
+## Running in production
+
+The local stack is built to compare tools. A production setup keeps the same idea (instrument
+once with OpenTelemetry, route through collectors), but hardens every layer and usually runs
+**one or two** backends, not five.
+
+### Target architecture
+
+```
+ services (agents with OpenTelemetry SDK)
+        │ OTLP, localhost or node-local
+        ▼
+ collector agents (DaemonSet / sidecar)        adds k8s metadata, batches, buffers
+        │ OTLP over TLS
+        ▼
+ load-balancing collector tier                  routes all spans of a trace to one replica
+        │
+        ▼
+ gateway collectors (Deployment, autoscaled)    redact → tail-sample → export
+        ├──▶ LLM observability backend          Langfuse / Opik / MLflow / Laminar
+        └──▶ existing tracing backend           Tempo, Jaeger, Datadog, ...
+```
+
+[`collector/otel-collector.prod.yaml`](collector/otel-collector.prod.yaml) is a gateway config to
+start from. It is validated in CI.
+
+### Step 1: choose the backend
+
+| If you mainly need | Choose | Why |
+|---|---|---|
+| Sessions, users, prompt versions, cost per trace | **Langfuse** | Most complete LLM product analytics and prompt management |
+| Systematic evaluation: datasets, experiments, LLM-as-a-judge | **Opik** | Strongest evaluation and testing workflow |
+| One place for classic ML and agents | **MLflow Tracing** | Traces next to experiments, models and the registry you already run |
+| Complex agents, browser agents | **Laminar** | Built for agents, records browser sessions |
+| No new tool at all | **OpenLLMetry** + your APM | LLM spans land in the tracing stack the team already operates |
+
+Self-hosted or managed: if traces contain customer data (banking, health, public sector), self-host
+in your own region or use a managed offer with EU data residency and a data processing agreement.
+
+### Step 2: instrument the services
+
+Use the same pattern as `agent-java`: GenAI semantic-convention spans for every agent run, LLM call
+and tool call. Production settings:
+
+| Setting | Production value | Reason |
+|---|---|---|
+| `OTEL_SERVICE_NAME` | the service name | Groups traces per service |
+| `OTEL_RESOURCE_ATTRIBUTES` | `service.version=1.4.2,deployment.environment=prod` | Compare releases, separate environments |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | the node-local collector | The app never talks to a backend directly |
+| `OTEL_TRACES_SAMPLER` | `parentbased_always_on` | Keep whole traces; sampling happens at the gateway |
+| `AGENT_CAPTURE_CONTENT` | `false` (Java agent) | Keeps prompts, answers and tool payloads out of traces |
+| `TRACELOOP_TRACE_CONTENT` | `false` (OpenLLMetry) | Same switch for the Python agent |
+
+With content capture off, traces still show the model, timings, token counts, tool names, errors and
+the full span tree, which is enough for most operational questions. Turn it on only in environments
+where the data may be stored, or behind the redaction rules below.
+
+### Step 3: deploy the collectors on Kubernetes
+
+- Run collector **agents as a DaemonSet** (or sidecars) and **gateways as a Deployment** with an autoscaler and a PodDisruptionBudget. The OpenTelemetry Operator or the official collector Helm chart can manage both.
+- Tail sampling needs all spans of a trace on the same gateway. With more than one gateway replica, add a load-balancing collector tier that routes by trace id.
+- Give exporters a sending queue and retries (already in the prod config) so a backend outage does not drop data straight away.
+- Watch the collectors themselves: health endpoint on `:13133`, plus their internal metrics for queue size, refused spans and failed exports.
+
+### Step 4: run the backend for high availability
+
+| Backend | Production components | How to deploy |
+|---|---|---|
+| Langfuse | Web and worker containers, PostgreSQL, ClickHouse, Redis, S3-compatible blob storage | Official Helm chart; managed PostgreSQL, ClickHouse and S3 where possible |
+| Opik | Backend and frontend, MySQL, ClickHouse, Redis, S3-compatible storage | Official Helm chart |
+| MLflow | Several tracking-server replicas behind an authenticating proxy, PostgreSQL backend store, S3 artifact store | Container on Kubernetes or a managed MLflow offering |
+| Laminar | Backend and frontend with its databases | Its full production compose file (`docker-compose-full.yml`) or a container platform |
+
+General rules: managed databases with backups, object storage for large payloads, at least two
+replicas of every stateless service, and the backend UI behind SSO.
+
+### Step 5: security and compliance
+
+- **TLS everywhere**: service → collector → backend. Terminate at an ingress or set `tls` on the collector receivers.
+- **Secrets** (backend API keys) in Kubernetes Secrets fed from Vault or a cloud secret manager, never in `.env` files or images.
+- **PII**: content capture off by default; the prod collector also masks account numbers, card-like numbers and email addresses before export.
+- **Access**: SSO for the UIs, one project per team or environment, read-only roles for most users.
+- **Retention**: set trace retention in the backend (for example 30 days for full traces, longer for aggregates) to match your data policy.
+- **Network policies**: only collectors may reach the backend ingestion endpoints.
+
+### Step 6: control volume and cost
+
+The prod config keeps what matters and samples the rest:
+
+| Policy | Keeps |
+|---|---|
+| `keep-errors` | 100% of traces with an error span (failed LLM call, failed tool, max steps reached) |
+| `keep-slow` | 100% of traces slower than 5 s |
+| `sample-the-rest` | 10% of everything else |
+
+Tune the percentages to your traffic and budget. Storage (mostly ClickHouse) is usually the largest
+cost of a self-hosted backend.
+
+### Step 7: alert on what users feel
+
+Turn traces into metrics (with the collector's span-metrics connector, or the backend's own
+dashboards) and alert on:
+
+| Signal | Source | Example alert |
+|---|---|---|
+| Agent latency | `invoke_agent` span duration | p95 above 10 s for 10 minutes |
+| Agent error rate | `invoke_agent` spans with status `ERROR` | above 2% |
+| Tool failures | `execute_tool` spans with status `ERROR`, by `gen_ai.tool.name` | any tool above 5% |
+| Runaway loops | `agent.max_steps_reached=true` | more than 0 per hour |
+| Token usage and cost | `gen_ai.usage.input_tokens` + `output_tokens` | daily cost above budget |
+| Model drift | `gen_ai.response.model` | a model version you did not deploy |
+
+### Step 8: close the loop with evaluations
+
+1. Collect real traces (good and bad) into a dataset in Langfuse, Opik or MLflow.
+2. Run offline evaluations against that dataset in CI before releasing a new prompt or model.
+3. Run online evaluations (LLM-as-a-judge) on a small sample of production traces.
+4. Link scores back to traces so a bad answer leads straight to the step that caused it.
+
+### Production checklist
+
+- [ ] One or two backends chosen, self-hosted or with a data processing agreement
+- [ ] Services emit GenAI spans with `service.version` and `deployment.environment`
+- [ ] Content capture off by default, redaction in the gateway
+- [ ] Collector agents and gateways deployed, autoscaled, with queues and retries
+- [ ] Load-balancing tier in front of tail-sampling gateways
+- [ ] Backend databases managed and backed up; UI behind SSO
+- [ ] TLS on every hop; secrets from a secret manager
+- [ ] Retention set to match the data policy
+- [ ] Alerts on latency, errors, tool failures, loops and cost
+- [ ] Evaluation datasets built from production traces and run in CI
+
 ## Limits
 
-- Message content is recorded in span attributes. That is fine for a demo, but real banking data would need redaction in the collector (for example with the `transform` or `redaction` processor) before export.
+- Message content is recorded in span attributes by default, which is fine for the demo. For real customer data, set `AGENT_CAPTURE_CONTENT=false` and use the redaction in `otel-collector.prod.yaml` (see [Running in production](#running-in-production)).
+- `otel-collector.prod.yaml` is a validated starting point, not a tested production deployment: sampling rates, queue sizes and redaction patterns must be tuned to real traffic and data.
 - Small local models sometimes skip tools or call them with wrong arguments; the traces make that visible but do not fix it.
 - Each backend renders the same attributes differently, and some UI features (cost, prompt links) need extra vendor attributes or configuration.
 - Running all five backends at once needs a machine with plenty of RAM; start only the ones you want to compare.

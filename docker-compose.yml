@@ -62,6 +62,7 @@ services:
       LLM_API_KEY: ${LLM_API_KEY:-}
       LLM_MODEL: ${LLM_MODEL:-llama3.2}
       LLM_PROVIDER: ${LLM_PROVIDER:-ollama}
+      AGENT_CAPTURE_CONTENT: ${AGENT_CAPTURE_CONTENT:-true}
       OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
       OTEL_RESOURCE_ATTRIBUTES: deployment.environment=local
     depends_on:
@@ -79,6 +80,7 @@ services:
       LLM_MODEL: ${LLM_MODEL:-llama3.2}
       TRACELOOP_BASE_URL: http://otel-collector:4318
       TRACELOOP_TELEMETRY: "false"
+      TRACELOOP_TRACE_CONTENT: ${AGENT_CAPTURE_CONTENT:-true}
     depends_on:
       ollama-pull:
         condition: service_completed_successfully

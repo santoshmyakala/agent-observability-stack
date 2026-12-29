@@ -4,6 +4,7 @@ import com.example.agent.llm.ChatResult;
 import com.example.agent.llm.LlmClient;
 import com.example.agent.llm.LlmProperties;
 import com.example.agent.telemetry.GenAiAttributes;
+import com.example.agent.telemetry.SpanContent;
 import com.example.agent.tools.BankingTools;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -76,8 +77,9 @@ public class BankingAgent {
                 .setAttribute(GenAiAttributes.LANGFUSE_USER_ID, userId)
                 .setAttribute(GenAiAttributes.LANGFUSE_TRACE_NAME, AGENT_NAME)
                 .setAttribute(GenAiAttributes.LANGFUSE_OBSERVATION_TYPE, "agent")
-                .setAttribute(GenAiAttributes.LANGFUSE_OBSERVATION_INPUT, userMessage)
                 .startSpan();
+        boolean capture = props.captureContent();
+        SpanContent.put(root, capture, GenAiAttributes.LANGFUSE_OBSERVATION_INPUT, userMessage);
 
         try (Scope ignored = root.makeCurrent()) {
             List<ObjectNode> messages = new ArrayList<>();
@@ -96,7 +98,7 @@ public class BankingAgent {
 
                 if (!result.hasToolCalls()) {
                     String answer = result.content();
-                    root.setAttribute(GenAiAttributes.LANGFUSE_OBSERVATION_OUTPUT, answer);
+                    SpanContent.put(root, capture, GenAiAttributes.LANGFUSE_OBSERVATION_OUTPUT, answer);
                     root.setAttribute(GenAiAttributes.USAGE_INPUT_TOKENS, inTokens);
                     root.setAttribute(GenAiAttributes.USAGE_OUTPUT_TOKENS, outTokens);
                     root.setAttribute("agent.steps", step);
@@ -121,7 +123,7 @@ public class BankingAgent {
             }
 
             String answer = "Sorry, I could not finish that request within " + props.maxSteps() + " steps.";
-            root.setAttribute(GenAiAttributes.LANGFUSE_OBSERVATION_OUTPUT, answer);
+            SpanContent.put(root, capture, GenAiAttributes.LANGFUSE_OBSERVATION_OUTPUT, answer);
             root.setAttribute("agent.max_steps_reached", true);
             root.setStatus(StatusCode.ERROR, "max steps reached");
             return new AgentResponse(answer, toolsUsed, props.maxSteps(), inTokens, outTokens,
@@ -144,14 +146,15 @@ public class BankingAgent {
                 .setAttribute(GenAiAttributes.TOOL_NAME, name)
                 .setAttribute(GenAiAttributes.TOOL_CALL_ID, callId)
                 .setAttribute(GenAiAttributes.TOOL_TYPE, "function")
-                .setAttribute(GenAiAttributes.TOOL_CALL_ARGUMENTS, args.toString())
                 .setAttribute(GenAiAttributes.LANGFUSE_OBSERVATION_TYPE, "tool")
-                .setAttribute(GenAiAttributes.LANGFUSE_OBSERVATION_INPUT, args.toString())
                 .startSpan();
+        boolean capture = props.captureContent();
+        SpanContent.put(span, capture, GenAiAttributes.TOOL_CALL_ARGUMENTS, args.toString());
+        SpanContent.put(span, capture, GenAiAttributes.LANGFUSE_OBSERVATION_INPUT, args.toString());
         try (Scope ignored = span.makeCurrent()) {
             String output = tools.execute(name, args);
-            span.setAttribute(GenAiAttributes.TOOL_CALL_RESULT, output);
-            span.setAttribute(GenAiAttributes.LANGFUSE_OBSERVATION_OUTPUT, output);
+            SpanContent.put(span, capture, GenAiAttributes.TOOL_CALL_RESULT, output);
+            SpanContent.put(span, capture, GenAiAttributes.LANGFUSE_OBSERVATION_OUTPUT, output);
             if (output.contains("\"error\"")) {
                 span.setStatus(StatusCode.ERROR, "tool returned an error");
             }

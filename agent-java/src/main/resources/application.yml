@@ -11,6 +11,8 @@ llm:
   model: ${LLM_MODEL:llama3.2}
   provider: ${LLM_PROVIDER:ollama}
   max-steps: ${AGENT_MAX_STEPS:5}
+  # Record prompts, completions and tool payloads on spans. Set to false in production.
+  capture-content: ${AGENT_CAPTURE_CONTENT:true}
 
 # The OpenTelemetry Spring Boot starter also reads the standard OTEL_* env vars,
 # e.g. OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318

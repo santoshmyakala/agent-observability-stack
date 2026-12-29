@@ -1,6 +1,7 @@
 package com.example.agent.llm;
 
 import com.example.agent.telemetry.GenAiAttributes;
+import com.example.agent.telemetry.SpanContent;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
@@ -64,8 +65,8 @@ public class LlmClient {
             }
 
             String inputJson = json.writeValueAsString(msgs);
-            span.setAttribute(GenAiAttributes.INPUT_MESSAGES, inputJson);
-            span.setAttribute(GenAiAttributes.LANGFUSE_OBSERVATION_INPUT, inputJson);
+            SpanContent.put(span, props.captureContent(), GenAiAttributes.INPUT_MESSAGES, inputJson);
+            SpanContent.put(span, props.captureContent(), GenAiAttributes.LANGFUSE_OBSERVATION_INPUT, inputJson);
 
             JsonNode response = http.post()
                     .uri("/chat/completions")
@@ -90,8 +91,8 @@ public class LlmClient {
             span.setAttribute(GenAiAttributes.FINISH_REASONS, List.of(finishReason));
             span.setAttribute(GenAiAttributes.USAGE_INPUT_TOKENS, inTok);
             span.setAttribute(GenAiAttributes.USAGE_OUTPUT_TOKENS, outTok);
-            span.setAttribute(GenAiAttributes.OUTPUT_MESSAGES, outputJson);
-            span.setAttribute(GenAiAttributes.LANGFUSE_OBSERVATION_OUTPUT, outputJson);
+            SpanContent.put(span, props.captureContent(), GenAiAttributes.OUTPUT_MESSAGES, outputJson);
+            SpanContent.put(span, props.captureContent(), GenAiAttributes.LANGFUSE_OBSERVATION_OUTPUT, outputJson);
 
             return new ChatResult(message, finishReason, inTok, outTok);
         } catch (Exception e) {

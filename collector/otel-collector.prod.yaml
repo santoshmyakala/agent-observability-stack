@@ -1,0 +1,113 @@
+# Production collector (gateway) config: a starting point, validated in CI.
+#
+# Differences from the local config:
+#   - masks account numbers, card-like numbers and email addresses in span attributes
+#   - drops health-check and actuator spans
+#   - tail sampling: keeps every error and every slow trace, samples the rest
+#   - batching and memory limits sized for a shared gateway
+#   - exports to one LLM backend (Langfuse here) plus your existing tracing backend
+#
+# Run it as a separate, horizontally scaled gateway (Deployment + Service), behind TLS.
+# Tail sampling needs every span of a trace on the same collector: with more than one
+# replica, put a load-balancing collector tier in front that routes by trace id.
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_percentage: 80
+    spike_limit_percentage: 20
+
+  # Drop noise before sampling and export.
+  filter/noise:
+    error_mode: ignore
+    traces:
+      span:
+        - 'IsMatch(attributes["url.path"], "^/actuator/.*")'
+
+  # Mask sensitive values in any captured content. Agents should also run with
+  # AGENT_CAPTURE_CONTENT=false (Java) or TRACELOOP_TRACE_CONTENT=false (Python)
+  # when the data must not leave the service at all.
+  transform/redact:
+    error_mode: ignore
+    trace_statements:
+      - context: span
+        statements:
+          - 'replace_all_patterns(attributes, "value", "ACC-[0-9]{4,}", "ACC-****")'
+          - 'replace_all_patterns(attributes, "value", "[0-9]{12,19}", "[REDACTED-NUMBER]")'
+          - 'replace_all_patterns(attributes, "value", "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+[.][A-Za-z]{2,}", "[REDACTED-EMAIL]")'
+          - 'delete_key(attributes, "user.email")'
+
+  tail_sampling:
+    decision_wait: 10s
+    num_traces: 50000
+    expected_new_traces_per_sec: 100
+    policies:
+      - name: keep-errors
+        type: status_code
+        status_code:
+          status_codes: [ERROR]
+      - name: keep-slow
+        type: latency
+        latency:
+          threshold_ms: 5000
+      - name: sample-the-rest
+        type: probabilistic
+        probabilistic:
+          sampling_percentage: 10
+
+  resource/env:
+    attributes:
+      - key: deployment.environment
+        value: ${env:DEPLOYMENT_ENVIRONMENT:-production}
+        action: upsert
+
+  batch:
+    send_batch_size: 1024
+    timeout: 5s
+
+exporters:
+  # LLM observability backend. Swap for Opik, MLflow or Laminar using the exporters in otel-collector.yaml.
+  otlphttp/langfuse:
+    traces_endpoint: ${env:LANGFUSE_OTLP_TRACES_ENDPOINT:-https://langfuse.example.internal/api/public/otel/v1/traces}
+    headers:
+      Authorization: "Bearer ${env:LANGFUSE_SECRET_KEY:-change-me}"
+      langfuse-project-id: "${env:LANGFUSE_PROJECT_ID:-change-me}"
+      x-langfuse-ingestion-version: "4"
+    compression: gzip
+    timeout: 10s
+    retry_on_failure:
+      enabled: true
+      max_elapsed_time: 300s
+    sending_queue:
+      enabled: true
+      queue_size: 5000
+
+  # Existing tracing backend used by the rest of the platform (Tempo, Jaeger, Datadog agent, ...).
+  otlp/tracing:
+    endpoint: ${env:TRACING_OTLP_GRPC_ENDPOINT:-tempo.example.internal:4317}
+    compression: gzip
+    retry_on_failure:
+      enabled: true
+    sending_queue:
+      enabled: true
+      queue_size: 5000
+
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+
+service:
+  extensions: [health_check]
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, filter/noise, transform/redact, tail_sampling, resource/env, batch]
+      exporters: [otlphttp/langfuse, otlp/tracing]

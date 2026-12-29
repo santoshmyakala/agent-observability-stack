@@ -11,7 +11,9 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
  * @param model    model name, e.g. llama3.2 or gpt-4o-mini
  * @param provider value for the gen_ai.provider.name attribute, e.g. ollama or openai
  * @param maxSteps maximum LLM round-trips per user request (guards against tool loops)
+ * @param captureContent record prompts, completions and tool payloads on spans (turn off in production)
  */
 @ConfigurationProperties(prefix = "llm")
-public record LlmProperties(String baseUrl, String apiKey, String model, String provider, int maxSteps) {
+public record LlmProperties(String baseUrl, String apiKey, String model, String provider, int maxSteps,
+                            boolean captureContent) {
 }
