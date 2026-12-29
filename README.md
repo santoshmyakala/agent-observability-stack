@@ -308,6 +308,228 @@ Every push and pull request runs [`ci.yml`](.github/workflows/ci.yml):
 - Running all five backends at once needs a machine with plenty of RAM; start only the ones you want to compare.
 - Tool data and currency rates are mock values.
 
+## Running it on your machine
+
+A step-by-step first run, with what you should see after each step. Answers, token counts,
+ids and timings differ from run to run; the shape of the output stays the same.
+
+### Step 1: check the prerequisites
+
+```bash
+docker --version
+docker compose version
+git --version
+```
+
+Expected:
+
+```
+Docker version 27.x.x, build ...
+Docker Compose version v2.x.x
+git version 2.x.x
+```
+
+Compose must be v2 (`docker compose`, not `docker-compose`). Give Docker at least 8 GB of RAM
+(Docker Desktop: Settings > Resources).
+
+### Step 2: clone and configure
+
+```bash
+git clone https://github.com/santoshmyakala/agent-observability-stack.git
+cd agent-observability-stack
+cp .env.example .env
+```
+
+Expected: a new `.env` file in the folder. Leave the placeholder keys as they are for now.
+
+### Step 3: start the core stack
+
+```bash
+docker compose up -d --build
+```
+
+The first run takes 5 to 15 minutes: it builds the Java image and downloads the `llama3.2`
+model (about 2 GB). Expected at the end:
+
+```
+ ✔ Container agent-observability-ollama-1          Healthy
+ ✔ Container agent-observability-jaeger-1          Started
+ ✔ Container agent-observability-otel-collector-1  Started
+ ✔ Container agent-observability-ollama-pull-1     Exited
+ ✔ Container agent-observability-banking-agent-1   Started
+```
+
+`ollama-pull` showing `Exited` is correct: it is a one-shot job that downloads the model.
+
+### Step 4: check that everything is up
+
+```bash
+docker compose ps --format "table {{.Service}}\t{{.Status}}"
+curl -s localhost:8080/actuator/health
+curl -s localhost:13133
+```
+
+Expected:
+
+```
+SERVICE          STATUS
+banking-agent    Up 1 minute
+jaeger           Up 1 minute
+ollama           Up 2 minutes (healthy)
+otel-collector   Up 1 minute
+
+{"status":"UP"}
+{"status":"Server available", ...}
+```
+
+If the health check fails, give the agent 20 seconds to start and try again, or read
+`docker compose logs banking-agent`.
+
+### Step 5: send one request
+
+```bash
+curl -s -X POST localhost:8080/api/chat \
+  -H 'Content-Type: application/json' \
+  -d '{"message":"What is the balance on ACC-1001?"}'
+```
+
+Expected (the first request is slower while the model loads, up to a minute on CPU):
+
+```json
+{
+  "answer": "The balance on ACC-1001 is 24,850.75 SEK.",
+  "toolsUsed": ["get_account_balance"],
+  "steps": 2,
+  "inputTokens": 540,
+  "outputTokens": 38,
+  "traceId": "8a3c60f7d188f8fa79d48a391a778fa6"
+}
+```
+
+The key checks: `toolsUsed` is not empty, the number matches the mock data (24850.75), and
+a `traceId` is returned.
+
+### Step 6: see the trace in Jaeger
+
+1. Open `http://localhost:16686`.
+2. Pick **Service: banking-agent**, then **Find Traces**.
+3. Open the newest `invoke_agent banking-agent` trace.
+
+Expected: a trace with about four spans, `invoke_agent`, `chat llama3.2`,
+`execute_tool get_account_balance` and a second `chat llama3.2`, plus the HTTP spans from the
+Spring instrumentation. Click a `chat` span to see `gen_ai.usage.input_tokens`,
+`gen_ai.request.model` and the messages. You can also paste the `traceId` from step 5 into the
+search box.
+
+### Step 7: send demo traffic
+
+```bash
+./scripts/demo-traffic.sh
+```
+
+Expected: five questions with their answers, then a session id:
+
+```
+> What is the balance on ACC-1001?
+{"answer":"The balance on ACC-1001 is 24,850.75 SEK.", ...}
+
+> Show my recent transactions on ACC-1001.
+...
+
+> What is the balance on ACC-9999?
+{"answer":"I couldn't find an account with the id ACC-9999.", ...}
+
+Done. Session id: demo-1767028800
+```
+
+In Jaeger, the `ACC-9999` trace has a red `execute_tool` span: that is the deliberate tool error.
+
+### Step 8: add the backends, one at a time
+
+Start one backend, put its key in `.env`, restart the collector and send traffic again. That
+loop is the same for each tool:
+
+```bash
+./scripts/start-backend.sh <name>
+# edit .env if the tool needs a key
+docker compose restart otel-collector
+./scripts/demo-traffic.sh
+```
+
+| Backend | Start command | Ready after | Key to put in `.env` | Where traces appear |
+|---|---|---|---|---|
+| MLflow | `./scripts/start-backend.sh mlflow` | about 1 min | none (`MLFLOW_EXPERIMENT_ID=0`) | `localhost:5000` > Default experiment > Traces |
+| Opik | `./scripts/start-backend.sh opik` | 3 to 5 min | none | `localhost:5173` > project `banking-agent` |
+| Langfuse | `./scripts/start-backend.sh langfuse` | 2 to 3 min | `LANGFUSE_SECRET_KEY`, `LANGFUSE_PROJECT_ID` | `localhost:3000` > Tracing |
+| Laminar | `./scripts/start-backend.sh laminar` | 2 to 4 min | `LMNR_PROJECT_API_KEY` | `localhost:5667` > Traces |
+
+MLflow is the easiest first one because it needs no sign-up and no key.
+
+Expected in each tool: five new traces named `invoke_agent banking-agent` (or `banking-agent`),
+each with its LLM and tool steps, and the same `traceId` values you saw in Jaeger.
+
+To check that the collector is delivering, watch its log while you send traffic:
+
+```bash
+docker compose logs -f otel-collector
+```
+
+A working backend shows no errors. A backend that is down or has a wrong key shows lines such as
+`Exporting failed. Will retry the request after interval.` with the exporter name, for example
+`otlphttp/langfuse`. That only affects that one backend.
+
+### Step 9: run the OpenLLMetry agent
+
+```bash
+docker compose --profile python run --rm python-agent
+```
+
+Expected:
+
+```
+> What is the balance on ACC-1001?
+The balance on ACC-1001 is 24,850.75 SEK.
+
+> How much is my EUR account worth in SEK?
+Your EUR account holds 1,310.20 EUR, about 15,067.30 SEK.
+
+> What is the balance on ACC-9999?
+I couldn't find that account.
+```
+
+In Jaeger and the other tools, the traces show up under the service `banking-agent-python`, with
+spans created by OpenLLMetry (`banking-agent.workflow`, `openai.chat`, tool tasks).
+
+### Step 10: take screenshots (optional)
+
+For the portfolio, capture the same request in each tool: the Jaeger timeline, the Langfuse
+trace and session view, the Opik trace, the MLflow Traces tab and the Laminar trace. Put them in
+`docs/screenshots/` and link them from the side-by-side summary above.
+
+### Stopping and cleaning up
+
+```bash
+docker compose down                                    # stop the core stack, keep the model
+docker compose -f tools/mlflow/docker-compose.yml down # stop MLflow
+(cd tools/langfuse/vendor && docker compose down)      # stop Langfuse
+(cd tools/laminar/vendor && docker compose down)       # stop Laminar
+(cd tools/opik/vendor && ./opik.sh --stop)             # stop Opik
+docker compose down -v                                 # also delete the downloaded model
+```
+
+### Troubleshooting
+
+| Symptom | Likely cause | Fix |
+|---|---|---|
+| `banking-agent` keeps restarting or never starts | Model still downloading | `docker compose logs ollama-pull`; wait until it exits |
+| First request times out | Model loading on CPU | Send it again; later requests are faster |
+| `toolsUsed` is empty and numbers look invented | Small model skipped the tool | Ask again, or switch to OpenAI in `.env` |
+| Nothing in Jaeger | Agent cannot reach the collector | `docker compose logs otel-collector`; check `OTEL_EXPORTER_OTLP_ENDPOINT` |
+| A backend gets nothing | Wrong key, or backend not running | Collector log shows the failing exporter; fix `.env`, restart the collector |
+| Port already in use | Another app on 3000, 5000, 5173 or 8080 | Stop that app, or change the port mapping |
+| MLflow returns 403 | Host check in newer MLflow | Keep `--allowed-hosts '*'` in `tools/mlflow/docker-compose.yml` |
+| On Linux, backends unreachable from the collector | `host.docker.internal` not resolving | It is mapped with `host-gateway`; check the Docker version is 20.10 or newer |
+
 ## Licence
 
 MIT, see [LICENSE](LICENSE).
