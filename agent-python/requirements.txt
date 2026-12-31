@@ -1,2 +1,2 @@
 traceloop-sdk>=0.49.2
-openai>=1.40
+openai>=3.76.1
